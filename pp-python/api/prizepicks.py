@@ -1,17 +1,22 @@
 """
 Vercel Python Serverless Function: PrizePicks esports proxy.
-Uses curl_cffi with edge101 TLS fingerprint impersonation to bypass PerimeterX.
+Uses the partner API endpoint which does not require TLS impersonation.
+Falls back to the main API with curl_cffi if the partner endpoint fails.
 """
 
 from http.server import BaseHTTPRequestHandler
 import json
 import time
+import urllib.request
+import urllib.parse
 
-PP_URL = "https://api.prizepicks.com/projections"
+PP_PARTNER_URL = "https://partner-api.prizepicks.com/projections"
+PP_MAIN_URL = "https://api.prizepicks.com/projections"
 
 GAME_NAME_MAP = {
     "LoL": "LOL",
     "League of Legends": "LOL",
+    "LOL": "LOL",
     "CS2": "CS2",
     "Counter-Strike": "CS2",
     "Counter-Strike 2": "CS2",
@@ -20,6 +25,10 @@ GAME_NAME_MAP = {
     "Dota 2": "DOTA2",
     "VAL": "VAL",
     "Valorant": "VAL",
+    "COD": "COD",
+    "Call of Duty": "COD",
+    "R6": "R6",
+    "Rainbow Six": "R6",
 }
 
 # In-memory cache (persists across warm Lambda invocations)
@@ -27,31 +36,8 @@ _cache = {"data": None, "time": 0}
 CACHE_TTL = 300  # 5 minutes
 
 
-def fetch_prizepicks():
-    from curl_cffi import requests as cffi_requests
-
-    resp = cffi_requests.get(
-        PP_URL,
-        params={
-            "per_page": 250,
-            "single_stat": "true",
-            "game_mode": "pickem",
-        },
-        headers={
-            "Accept": "application/json",
-            "Referer": "https://app.prizepicks.com/",
-            "Accept-Language": "en-US,en;q=0.9",
-        },
-        impersonate="edge101",
-        timeout=30,
-    )
-
-    if resp.status_code != 200:
-        return {"error": f"HTTP {resp.status_code}", "lines": [], "available": False}
-
-    data = resp.json()
-
-    # Build lookups from "included"
+def _parse_projections(data):
+    """Parse JSON:API response into simplified line objects."""
     players_map = {}
     leagues_map = {}
     for item in data.get("included", []):
@@ -67,7 +53,6 @@ def fetch_prizepicks():
             if name in GAME_NAME_MAP:
                 leagues_map[item["id"]] = name
 
-    # Extract esports lines
     lines = []
     for proj in data.get("data", []):
         attrs = proj.get("attributes") or {}
@@ -97,12 +82,84 @@ def fetch_prizepicks():
             "status": attrs.get("status", ""),
         })
 
+    return lines, len(data.get("data", []))
+
+
+def _fetch_via_partner():
+    """Fetch from the partner API (no bot protection)."""
+    params = urllib.parse.urlencode({
+        "per_page": 250,
+        "single_stat": "true",
+        "game_mode": "pickem",
+    })
+    url = f"{PP_PARTNER_URL}?{params}"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"HTTP {resp.status}")
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _fetch_via_curl_cffi():
+    """Fallback: fetch from the main API with TLS impersonation."""
+    from curl_cffi import requests as cffi_requests
+    resp = cffi_requests.get(
+        PP_MAIN_URL,
+        params={
+            "per_page": 250,
+            "single_stat": "true",
+            "game_mode": "pickem",
+        },
+        headers={
+            "Accept": "application/json",
+            "Referer": "https://app.prizepicks.com/",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+        impersonate="chrome131",
+        timeout=30,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"HTTP {resp.status_code}")
+    return resp.json()
+
+
+def fetch_prizepicks():
+    errors = []
+
+    # Primary: partner API (no bot protection)
+    try:
+        data = _fetch_via_partner()
+        lines, total = _parse_projections(data)
+        return {
+            "lines": lines,
+            "available": True,
+            "source": "partner-api",
+            "total_projections": total,
+            "esports_count": len(lines),
+            "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+    except Exception as e:
+        errors.append(f"partner-api: {e}")
+
+    # Fallback: main API with curl_cffi TLS impersonation
+    try:
+        data = _fetch_via_curl_cffi()
+        lines, total = _parse_projections(data)
+        return {
+            "lines": lines,
+            "available": True,
+            "source": "api-curl_cffi",
+            "total_projections": total,
+            "esports_count": len(lines),
+            "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+    except Exception as e:
+        errors.append(f"curl_cffi: {e}")
+
     return {
-        "lines": lines,
-        "available": True,
-        "total_projections": len(data.get("data", [])),
-        "esports_count": len(lines),
-        "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "error": "; ".join(errors),
+        "lines": [],
+        "available": False,
     }
 
 
