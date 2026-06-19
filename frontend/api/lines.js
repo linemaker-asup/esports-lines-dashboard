@@ -151,11 +151,88 @@ async function fetchUnderdogLines() {
 }
 
 // ---------------------------------------------------------------------------
-// PrizePicks fetching (via Python proxy with curl_cffi TLS impersonation)
+// PrizePicks fetching
+// Primary: direct call to partner API (no bot protection).
+// Fallback: Python proxy with curl_cffi TLS impersonation.
 // ---------------------------------------------------------------------------
+const PP_PARTNER_URL = "https://partner-api.prizepicks.com/projections";
 const PP_PROXY_URL = "https://pp-python.vercel.app/api/prizepicks";
 
+const PP_GAME_NAME_MAP = {
+  LoL: "LOL", "League of Legends": "LOL", LOL: "LOL",
+  CS2: "CS2", "Counter-Strike": "CS2", "Counter-Strike 2": "CS2",
+  DOTA2: "DOTA2", Dota2: "DOTA2", "Dota 2": "DOTA2",
+  VAL: "VAL", Valorant: "VAL",
+  COD: "COD", "Call of Duty": "COD",
+  R6: "R6", "Rainbow Six": "R6",
+};
+
+function parsePrizePicksJsonApi(data) {
+  const playersMap = {};
+  const leaguesMap = {};
+  for (const item of data.included || []) {
+    if (item.type === "new_player") {
+      const a = item.attributes || {};
+      playersMap[item.id] = {
+        name: a.display_name || a.name || "Unknown",
+        team: a.team || "",
+      };
+    } else if (item.type === "league") {
+      const name = (item.attributes || {}).name || "";
+      if (PP_GAME_NAME_MAP[name]) leaguesMap[item.id] = name;
+    }
+  }
+
+  const lines = [];
+  for (const proj of data.data || []) {
+    const attrs = proj.attributes || {};
+    const rels = proj.relationships || {};
+    const leagueId = String(((rels.league || {}).data || {}).id || "");
+    const leagueName = leaguesMap[leagueId] || "";
+    const gameName = PP_GAME_NAME_MAP[leagueName];
+    if (!gameName) continue;
+    const lineScore = attrs.line_score;
+    if (lineScore == null) continue;
+    const playerId = String(((rels.new_player || {}).data || {}).id || "");
+    const player = playersMap[playerId] || {};
+    lines.push({
+      platform: "PrizePicks",
+      game: gameName,
+      player: player.name || "Unknown",
+      team: player.team || "",
+      match: attrs.description || "",
+      scheduled: attrs.start_time || "",
+      stat: attrs.stat_type || "",
+      line: parseFloat(lineScore),
+      flash_sale_line: attrs.flash_sale_line_score ? parseFloat(attrs.flash_sale_line_score) : null,
+      is_promo: attrs.is_promo || false,
+      odds_type: attrs.odds_type || "standard",
+      status: attrs.status || "",
+    });
+  }
+  return lines;
+}
+
 async function fetchPrizePicksLines() {
+  // Primary: partner API (no bot protection)
+  try {
+    const url = `${PP_PARTNER_URL}?per_page=250&single_stat=true&game_mode=pickem`;
+    const resp = await fetch(url, {
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(30000),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      const lines = parsePrizePicksJsonApi(data);
+      console.log(`[PrizePicks] Fetched ${lines.length} esports lines via partner API (${(data.data || []).length} total)`);
+      return { lines, available: true };
+    }
+    console.warn(`[PrizePicks] Partner API HTTP ${resp.status}, falling back to proxy`);
+  } catch (err) {
+    console.warn(`[PrizePicks] Partner API error: ${err}, falling back to proxy`);
+  }
+
+  // Fallback: Python proxy
   try {
     const resp = await fetch(PP_PROXY_URL, {
       headers: { Accept: "application/json" },

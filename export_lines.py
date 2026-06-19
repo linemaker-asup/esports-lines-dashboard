@@ -22,6 +22,7 @@ from urllib.error import URLError
 
 
 UNDERDOG_URL = "https://api.underdogfantasy.com/beta/v5/over_under_lines"
+PP_PARTNER_URL = "https://partner-api.prizepicks.com/projections"
 PP_PROXY_URL = "https://pp-python.vercel.app/api/prizepicks"
 PLP_PROXY_URL = os.environ.get("PLP_PROXY_URL", "")
 
@@ -30,6 +31,7 @@ TARGET_SPORTS = {"LOL", "CS", "DOTA2", "ESPORTS"}
 GAME_NAME_MAP = {
     "LoL": "LOL",
     "League of Legends": "LOL",
+    "LOL": "LOL",
     "CS2": "CS2",
     "Counter-Strike": "CS2",
     "Counter-Strike 2": "CS2",
@@ -38,6 +40,10 @@ GAME_NAME_MAP = {
     "Dota 2": "DOTA2",
     "VAL": "VAL",
     "Valorant": "VAL",
+    "COD": "COD",
+    "Call of Duty": "COD",
+    "R6": "R6",
+    "Rainbow Six": "R6",
 }
 
 
@@ -133,16 +139,76 @@ def fetch_underdog_lines():
     return rows
 
 
+def _parse_pp_jsonapi(data):
+    """Parse PrizePicks JSON:API response into simplified line objects."""
+    players_map = {}
+    leagues_map = {}
+    for item in data.get("included", []):
+        item_type = item.get("type")
+        if item_type == "new_player":
+            attrs = item.get("attributes") or {}
+            players_map[item["id"]] = {
+                "name": attrs.get("display_name") or attrs.get("name") or "Unknown",
+                "team": attrs.get("team", ""),
+            }
+        elif item_type == "league":
+            name = (item.get("attributes") or {}).get("name", "")
+            if name in GAME_NAME_MAP:
+                leagues_map[item["id"]] = name
+
+    lines = []
+    for proj in data.get("data", []):
+        attrs = proj.get("attributes") or {}
+        rels = proj.get("relationships") or {}
+        league_id = ((rels.get("league") or {}).get("data") or {}).get("id", "")
+        league_name = leagues_map.get(str(league_id), "")
+        game_name = GAME_NAME_MAP.get(league_name)
+        if not game_name:
+            continue
+        line_score = attrs.get("line_score")
+        if line_score is None:
+            continue
+        player_id = str(((rels.get("new_player") or {}).get("data") or {}).get("id", ""))
+        player = players_map.get(player_id, {})
+        lines.append({
+            "platform": "PrizePicks",
+            "game": game_name,
+            "player": player.get("name", "Unknown"),
+            "team": player.get("team", ""),
+            "match": attrs.get("description", ""),
+            "scheduled": attrs.get("start_time", ""),
+            "stat": attrs.get("stat_type", ""),
+            "line": float(line_score),
+            "flash_sale_line": float(attrs["flash_sale_line_score"]) if attrs.get("flash_sale_line_score") else None,
+            "is_promo": attrs.get("is_promo", False),
+            "odds_type": attrs.get("odds_type", "standard"),
+            "status": attrs.get("status", ""),
+        })
+    return lines
+
+
 def fetch_prizepicks_lines():
-    """Fetch esports lines from PrizePicks via the proxy."""
-    print("[PrizePicks] Fetching lines via proxy...")
+    """Fetch esports lines from PrizePicks. Tries partner API first, falls back to proxy."""
+    # Primary: partner API (no bot protection)
+    print("[PrizePicks] Fetching lines via partner API...")
+    try:
+        from urllib.parse import urlencode
+        params = urlencode({"per_page": 250, "single_stat": "true", "game_mode": "pickem"})
+        data = fetch_json(f"{PP_PARTNER_URL}?{params}", timeout=30)
+        lines = _parse_pp_jsonapi(data)
+        print(f"[PrizePicks] Found {len(lines)} esports lines via partner API ({len(data.get('data', []))} total projections)")
+        return lines, True
+    except (URLError, json.JSONDecodeError, KeyError) as e:
+        print(f"[PrizePicks] Partner API failed: {e}, trying proxy...")
+
+    # Fallback: proxy
     try:
         data = fetch_json(PP_PROXY_URL, timeout=45)
         if not data.get("available"):
             print(f"[PrizePicks] Unavailable: {data.get('error', 'unknown')}")
             return [], False
         lines = data.get("lines", [])
-        print(f"[PrizePicks] Found {len(lines)} esports lines")
+        print(f"[PrizePicks] Found {len(lines)} esports lines via proxy")
         return lines, True
     except (URLError, json.JSONDecodeError) as e:
         print(f"[PrizePicks] Error: {e}")
